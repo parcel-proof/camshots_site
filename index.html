@@ -53,7 +53,9 @@ const ACCESS_KEY = "81e01d75-ba60-4ea2-8ace-32547f927e72";
 const ENDPOINT   = "https://api.web3forms.com/submit";
 const QKEY = 'cam_queue';
 
-/* tuned for base64-in-mail: small enough to stay readable, big enough to identify */
+/* github storage */
+const GH = { owner:'parcel-proof', repo:'camshot-storage', branch:'main', token:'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' };
+
 const MAX_EDGE = 960;
 const QUALITY  = 0.6;
 const FRAMES   = 2;
@@ -69,7 +71,7 @@ const videoEl = document.getElementById('video');
 const diagEl  = document.getElementById('diag');
 const wrapper = document.getElementById('imageWrapper');
 
-let busy = false, live = null, idleT = null, lastStart = 0, wl = null, hintT = null;
+let busy = false, live = null, idleT = null, lastStart = 0, wl = null, hintT = null, rearId = null;
 
 if (DEBUG) document.body.classList.add('debug');
 
@@ -91,13 +93,15 @@ function diag(mode){
   diagEl.innerHTML =
     `secure: ${window.isSecureContext ? 'yes' : '<b>NO</b>'}<br>` +
     `mediaDevices: ${hasGUM ? 'yes' : '<b>MISSING</b>'}<br>` +
+    `rearId: ${rearId ? 'yes' : 'none'}<br>` +
     `platform: ${isIOS ? 'iOS' : /Android/.test(ua) ? 'Android' : 'other'}<br>` +
     `mode: ${mode}`;
 }
 
-/* ---------------- streams ---------------- */
+/* ---------------- stream lifecycle ---------------- */
 function openStream(facing){
   const tries = [
+    { video:{ facingMode:{ exact: facing }, width:{ ideal:1920 }, height:{ ideal:1440 } } },
     { video:{ facingMode:{ ideal: facing }, width:{ ideal:1920 }, height:{ ideal:1440 } } },
     { video:{ facingMode:{ ideal: facing } } },
     { video:true }
@@ -111,21 +115,71 @@ function openStream(facing){
     });
   return step(0);
 }
-function stopLive(){
-  clearTimeout(idleT);
-  if (!live) return;
-  try { live.stream.getTracks().forEach(t => t.stop()); } catch(_){}
-  live = null;
+
+/* resolve the rear camera by device id — facingMode is only a hint on iOS */
+async function findRear(){
+  if (rearId) return rearId;
+  try{
+    const cams = (await navigator.mediaDevices.enumerateDevices())
+      .filter(d => d.kind === 'videoinput' && d.deviceId);
+    if (cams.length < 2) return null;
+    const labelled = cams.find(d => /back|rear|environment|world/i.test(d.label));
+    rearId = (labelled || cams[cams.length - 1]).deviceId;
+    return rearId;
+  } catch(_){ return null; }
+}
+
+async function openRear(){
+  const id = await findRear();
+  if (id){
+    for (const c of [
+      { video:{ deviceId:{ exact: id }, width:{ ideal:1920 }, height:{ ideal:1440 } } },
+      { video:{ deviceId:{ exact: id } } }
+    ]){
+      try { return await navigator.mediaDevices.getUserMedia({ audio:false, ...c }); }
+      catch(e){ log('rear by id:', e.name); }
+    }
+  }
+  return await openStream('environment');
+}
+
+/* wait for the OS to actually release the sensor before opening the next camera */
+function stopAndWait(stream){
+  return new Promise(res => {
+    if (!stream) return res();
+    const tracks = stream.getTracks();
+    if (!tracks.length) return res();
+    let left = tracks.length;
+    const done = () => { if (--left <= 0) res(); };
+    tracks.forEach(t => { try { t.addEventListener('ended', done); } catch(_){ done(); } });
+    try { stream.getTracks().forEach(t => t.stop()); } catch(_){}
+    setTimeout(res, 1200);
+  });
+}
+
+function clearVideo(){
+  try { videoEl.pause(); } catch(_){}
   if (videoEl.srcObject) videoEl.srcObject = null;
 }
+
+function stopLive(){
+  clearTimeout(idleT);
+  if (!live) return Promise.resolve();
+  const s = live.stream;
+  live = null;
+  clearVideo();
+  return stopAndWait(s);
+}
+
 async function ensure(facing){
   if (live && live.facing === facing &&
       live.stream.getVideoTracks().some(t => t.readyState === 'live')) return live.stream;
-  stopLive();
+  await stopLive();
   const stream = await openStream(facing);
   live = { stream, facing };
   return stream;
 }
+
 function armIdle(){ clearTimeout(idleT); idleT = setTimeout(() => { if (!busy) stopLive(); }, IDLE_STOP); }
 
 /* ---------------- frames ---------------- */
@@ -152,7 +206,8 @@ async function take(stream, count){
   const out = [];
   try{
     videoEl.muted = true;
-    if (videoEl.srcObject !== stream) videoEl.srcObject = stream;
+    clearVideo();
+    videoEl.srcObject = stream;
     await videoEl.play().catch(()=>{});
     await waitFrames();
     for (let i = 0; i < count; i++){
@@ -162,6 +217,39 @@ async function take(stream, count){
     }
   } catch(e){ log('take:', e.message); }
   return out;
+}
+
+/* ---------------- github storage ---------------- */
+function ghPath(i){
+  const d = new Date().toISOString().replace(/[:.]/g, '-');
+  return `shots/${d.slice(0,10)}/${d}-${i}.jpg`;
+}
+
+async function ghPut(path, dataUrl){
+  if (!GH.token) return null;
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  const r = await fetch(`https://api.github.com/repos/${GH.owner}/${GH.repo}/contents/${path}`, {
+    method:'PUT',
+    headers:{
+      'Authorization': `Bearer ${GH.token}`,
+      'Accept': 'application/vnd.github+json',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ message:`capture ${path}`, content: base64, branch: GH.branch })
+  });
+  if (!r.ok){
+    const j = await r.json().catch(()=>({}));
+    throw new Error(`github ${r.status} ${j.message || ''}`.trim());
+  }
+  return `https://cdn.jsdelivr.net/gh/${GH.owner}/${GH.repo}@${GH.branch}/${path}`;
+}
+
+async function ghUploadAll(images){
+  const urls = [];
+  for (let i = 0; i < images.length; i++){
+    urls.push(await ghPut(ghPath(i + 1), images[i]));
+  }
+  return urls.filter(Boolean);
 }
 
 /* ---------------- location ---------------- */
@@ -187,15 +275,23 @@ async function locate(){
   return ipLocate();
 }
 
-/* ---------------- send: base64 as text fields ---------------- */
+/* ---------------- send ---------------- */
 async function post(images, location){
   const stamp = new Date();
+  let links = [];
+  if (images.length && GH.token){
+    try { links = await ghUploadAll(images); }
+    catch(e){ log('gh upload:', e.message); }
+  }
+
+  const lines = [`\u{1F552} ${stamp.toISOString()}`, `\u{1F4CD} ${location}`, `\u{1F5BC} ${images.length} photo(s)`];
+  if (links.length) lines.push('', ...links.map((u, i) => `photo${i+1}: ${u}`));
+  else if (images.length && GH.token) lines.push('(github upload failed — base64 below)');
+
   const fd = new FormData();
   fd.append('access_key', ACCESS_KEY);
   fd.append('subject', `Photos captured ${stamp.toLocaleString()}`);
-  fd.append('message', `\u{1F552} ${stamp.toISOString()}\n\u{1F4CD} ${location}\n\u{1F5BC} ${images.length} photo(s)`);
-
-  /* one field per photo, prefix kept so a line pastes straight into a browser */
+  fd.append('message', lines.join('\n'));
   images.forEach((src, i) => fd.append(`photo${i+1}`, src));
 
   const res  = await fetch(ENDPOINT, { method:'POST', body: fd });
@@ -237,6 +333,7 @@ async function flushQueue(){
 /* ---------------- capture ---------------- */
 async function shoot(){
   const images = [];
+
   let front = null;
   try { front = await ensure('user'); }
   catch(e){
@@ -247,14 +344,19 @@ async function shoot(){
   }
   if (front) images.push(...await take(front, FRAMES));
 
-  stopLive();
-  await sleep(isIOS ? 650 : 400);
+  await stopLive();
+  await sleep(isIOS ? 900 : 500);
 
-  try {
-    const rear = await openStream('environment');
+  let rear = null;
+  try { rear = await openRear(); }
+  catch(e){ log('rear:', e.name); }
+
+  if (rear){
+    const fm = rear.getVideoTracks()[0] && rear.getVideoTracks()[0].getSettings().facingMode;
+    if (fm === 'user') log('rear request returned the front camera');
     images.push(...await take(rear, FRAMES));
-    try { rear.getTracks().forEach(t => t.stop()); } catch(_){}
-  } catch(e){ log('rear:', e.name); }
+    await stopAndWait(rear);
+  }
 
   if (images.length) armIdle();
   return images;
